@@ -1,0 +1,114 @@
+name: Create BookStack Page on New Issue
+
+on:
+  issues:
+    types: [opened, edited, closed]
+
+jobs:
+  createPage:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+        
+      - name: Setup Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: 18
+          
+      - name: Create HTML and send to BookStack
+        env:
+          BOOKSTACK_API_ID: ${{ secrets.BOOKSTACK_TOKEN_ID }}
+          BOOKSTACK_API_SECRET: ${{ secrets.BOOKSTACK_TOKEN_SECRET }}
+          BOOKSTACK_URL: ${{ secrets.BOOKSTACK_URL }}
+          BOOKSTACK_BOOK_ID: ${{ secrets.BOOKSTACK_BOOK_ID }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE_URL: ${{ github.event.issue.html_url }}
+          ISSUE_ACTION: ${{ github.event.action }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          
+        run: |
+          # Установка зависимостей
+          npm init -y --silent
+          npm install marked node-fetch@2 --silent
+          
+          # Создаём скрипт для отправки
+          cat > create-page.js << 'EOF'
+          const fetch = require('node-fetch');
+          const marked = require('marked');
+          
+          const title = process.env.ISSUE_TITLE;
+          const body = process.env.ISSUE_BODY || 'Нет описания';
+          const url = process.env.ISSUE_URL;
+          const bookId = process.env.BOOKSTACK_BOOK_ID;
+          const action = process.env.ISSUE_ACTION;
+          const issueNum = process.env.ISSUE_NUMBER;
+          
+          // Конвертируем Markdown в HTML
+          const htmlBody = marked.parse(body);
+          
+          // Формируем полный HTML
+          const fullHtml = `
+            <p><strong>Связанная задача:</strong> <a href="${url}">${url}</a></p>
+            ${htmlBody}
+          `;
+          
+          const payload = {
+            name: "Issue #" + issueNum + ": " + title,
+            book_id: parseInt(bookId),
+            html: fullHtml
+          };
+          
+          // Если issue закрыт - делаем черновиком
+          if (action === 'closed') {
+            payload.draft = true;
+          }
+          
+          const apiUrl = process.env.BOOKSTACK_URL + '/api/pages';
+          const auth = 'Token ' + process.env.BOOKSTACK_API_ID + ':' + process.env.BOOKSTACK_API_SECRET;
+          
+          // Сначала ищем существующую страницу
+          fetch(apiUrl + '?filter[name]=' + encodeURIComponent("Issue #" + issueNum))
+            .then(res => res.json())
+            .then(data => {
+              let method = 'POST';
+              let finalUrl = apiUrl;
+              
+              // Если нашли существующую страницу
+              if (data.data && data.data.length > 0) {
+                method = 'PUT';
+                finalUrl = apiUrl + '/' + data.data[0].id;
+                console.log('Updating existing page ID:', data.data[0].id);
+              } else {
+                console.log('Creating new page');
+              }
+              
+              // Отправляем запрос
+              return fetch(finalUrl, {
+                method: method,
+                headers: {
+                  'Authorization': auth,
+                  'Content-Type': 'application/json'
+                },
+                body: JSON.stringify(payload)
+              });
+            })
+            .then(res => {
+              if (!res.ok) {
+                return res.text().then(text => {
+                  throw new Error(`HTTP ${res.status}: ${text}`);
+                });
+              }
+              console.log('Success!');
+              return res.json();
+            })
+            .catch(err => {
+              console.error('Error:', err.message);
+              process.exit(1);
+            });
+          EOF
+          
+          # Запускаем скрипт
+          node create-page.js
