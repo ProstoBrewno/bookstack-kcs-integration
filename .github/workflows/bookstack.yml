@@ -1,15 +1,15 @@
-name: Create BookStack Page on New Issue
+name: Sync GitHub Issues to BookStack
 
 on:
   issues:
     types: [opened, edited, closed]
 
 jobs:
-  createPage:
+  sync-issue:
     runs-on: ubuntu-latest
     
     steps:
-      - name: Checkout code
+      - name: Checkout repository
         uses: actions/checkout@v3
         
       - name: Setup Node.js
@@ -17,98 +17,123 @@ jobs:
         with:
           node-version: 18
           
-      - name: Create HTML and send to BookStack
-        env:
-          BOOKSTACK_API_ID: ${{ secrets.BOOKSTACK_TOKEN_ID }}
-          BOOKSTACK_API_SECRET: ${{ secrets.BOOKSTACK_TOKEN_SECRET }}
-          BOOKSTACK_URL: ${{ secrets.BOOKSTACK_URL }}
-          BOOKSTACK_BOOK_ID: ${{ secrets.BOOKSTACK_BOOK_ID }}
-          ISSUE_TITLE: ${{ github.event.issue.title }}
-          ISSUE_BODY: ${{ github.event.issue.body }}
-          ISSUE_URL: ${{ github.event.issue.html_url }}
-          ISSUE_ACTION: ${{ github.event.action }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
-          
+      - name: Install dependencies
         run: |
-          # Установка зависимостей
           npm init -y --silent
           npm install marked node-fetch@2 --silent
           
-          # Создаём скрипт для отправки
-          cat > create-page.js << 'EOF'
+      - name: Create or update BookStack page
+        env:
+          BOOKSTACK_URL: ${{ secrets.BOOKSTACK_URL }}
+          TOKEN_ID: ${{ secrets.BOOKSTACK_TOKEN_ID }}
+          TOKEN_SECRET: ${{ secrets.BOOKSTACK_TOKEN_SECRET }}
+          BOOK_ID: ${{ secrets.BOOKSTACK_BOOK_ID }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_URL: ${{ github.event.issue.html_url }}
+          ACTION_TYPE: ${{ github.event.action }}
+        run: |
+          cat > sync.js << 'EOF'
           const fetch = require('node-fetch');
           const marked = require('marked');
           
-          const title = process.env.ISSUE_TITLE;
-          const body = process.env.ISSUE_BODY || 'Нет описания';
-          const url = process.env.ISSUE_URL;
-          const bookId = process.env.BOOKSTACK_BOOK_ID;
-          const action = process.env.ISSUE_ACTION;
-          const issueNum = process.env.ISSUE_NUMBER;
+          // Данные из окружения
+          const {
+            BOOKSTACK_URL,
+            TOKEN_ID,
+            TOKEN_SECRET,
+            BOOK_ID,
+            ISSUE_TITLE,
+            ISSUE_BODY,
+            ISSUE_NUMBER,
+            ISSUE_URL,
+            ACTION_TYPE
+          } = process.env;
           
-          // Конвертируем Markdown в HTML
-          const htmlBody = marked.parse(body);
+          console.log(`Processing issue #${ISSUE_NUMBER} (${ACTION_TYPE})`);
           
-          // Формируем полный HTML
-          const fullHtml = `
-            <p><strong>Связанная задача:</strong> <a href="${url}">${url}</a></p>
-            ${htmlBody}
+          // Конвертация Markdown в HTML
+          const htmlContent = marked.parse(ISSUE_BODY || 'Нет описания');
+          
+          // Формируем полный HTML с KCS-структурой
+          const fullHTML = `
+            <div class="kcs-article">
+              <h2>GitHub Issue: <a href="${ISSUE_URL}">#${ISSUE_NUMBER}</a></h2>
+              <p><strong>Статус:</strong> ${ACTION_TYPE === 'closed' ? 'Закрыто' : 'Активно'}</p>
+              <hr>
+              ${htmlContent}
+              <hr>
+              <p><em>Статья создана автоматически из GitHub Issue</em></p>
+            </div>
           `;
           
-          const payload = {
-            name: "Issue #" + issueNum + ": " + title,
-            book_id: parseInt(bookId),
-            html: fullHtml
+          // Подготовка данных для BookStack
+          const pageData = {
+            name: `Issue #${ISSUE_NUMBER}: ${ISSUE_TITLE}`,
+            book_id: parseInt(BOOK_ID),
+            html: fullHTML,
+            draft: ACTION_TYPE === 'closed'  // Черновик если закрыто
           };
           
-          // Если issue закрыт - делаем черновиком
-          if (action === 'closed') {
-            payload.draft = true;
+          const apiUrl = `${BOOKSTACK_URL}/api/pages`;
+          const authHeader = `Token ${TOKEN_ID}:${TOKEN_SECRET}`;
+          
+          // Функция для поиска существующей страницы
+          async function findExistingPage() {
+            const searchUrl = `${apiUrl}?filter[name]=Issue #${ISSUE_NUMBER}`;
+            try {
+              const response = await fetch(searchUrl, {
+                headers: { 'Authorization': authHeader }
+              });
+              const data = await response.json();
+              return data.data && data.data.length > 0 ? data.data[0].id : null;
+            } catch (error) {
+              console.error('Search error:', error);
+              return null;
+            }
           }
           
-          const apiUrl = process.env.BOOKSTACK_URL + '/api/pages';
-          const auth = 'Token ' + process.env.BOOKSTACK_API_ID + ':' + process.env.BOOKSTACK_API_SECRET;
-          
-          // Сначала ищем существующую страницу
-          fetch(apiUrl + '?filter[name]=' + encodeURIComponent("Issue #" + issueNum))
-            .then(res => res.json())
-            .then(data => {
+          // Основная функция
+          async function syncToBookStack() {
+            try {
+              const existingPageId = await findExistingPage();
               let method = 'POST';
-              let finalUrl = apiUrl;
+              let url = apiUrl;
               
-              // Если нашли существующую страницу
-              if (data.data && data.data.length > 0) {
+              if (existingPageId) {
                 method = 'PUT';
-                finalUrl = apiUrl + '/' + data.data[0].id;
-                console.log('Updating existing page ID:', data.data[0].id);
+                url = `${apiUrl}/${existingPageId}`;
+                console.log(`Updating existing page ID: ${existingPageId}`);
               } else {
                 console.log('Creating new page');
               }
               
-              // Отправляем запрос
-              return fetch(finalUrl, {
+              const response = await fetch(url, {
                 method: method,
                 headers: {
-                  'Authorization': auth,
+                  'Authorization': authHeader,
                   'Content-Type': 'application/json'
                 },
-                body: JSON.stringify(payload)
+                body: JSON.stringify(pageData)
               });
-            })
-            .then(res => {
-              if (!res.ok) {
-                return res.text().then(text => {
-                  throw new Error(`HTTP ${res.status}: ${text}`);
-                });
+              
+              if (!response.ok) {
+                const errorText = await response.text();
+                throw new Error(`HTTP ${response.status}: ${errorText}`);
               }
-              console.log('Success!');
-              return res.json();
-            })
-            .catch(err => {
-              console.error('Error:', err.message);
+              
+              const result = await response.json();
+              console.log(`✅ Success! Page ${existingPageId ? 'updated' : 'created'}: ${result.name}`);
+              
+            } catch (error) {
+              console.error('❌ Error:', error.message);
               process.exit(1);
-            });
+            }
+          }
+          
+          // Запуск
+          syncToBookStack();
           EOF
           
-          # Запускаем скрипт
-          node create-page.js
+          node sync.js
